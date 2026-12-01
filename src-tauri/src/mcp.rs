@@ -57,6 +57,8 @@ pub struct Paths {
     pub models_dir: PathBuf,
     pub bundled_models_dir: Option<PathBuf>,
     pub recordings_default: PathBuf,
+    /// Dónde grabar si `recordings_default` (o la carpeta de los ajustes) no se puede crear.
+    pub recordings_fallback: PathBuf,
     /// Buzón de trabajos de la ventana (`None` si no se supo la carpeta de datos).
     pub inbox_dir: Option<PathBuf>,
     /// `jobs.json` de la ventana (sólo se lee, para los datos de la reunión).
@@ -397,11 +399,13 @@ impl Server {
             return Err(anyhow!(tr!("A recording is already in progress.", "Ya hay una grabación en curso.")));
         }
         let settings = self.settings();
+        let (output_dir, warning) =
+            crate::recorder::ensure_output_dir(&self.recordings_dir(), Some(&self.paths.recordings_fallback))?;
         let opts = crate::recorder::StartOptions {
             capture_mic: settings.record_mic,
             mic_device: settings.mic_device.clone(),
             capture_system: settings.record_system,
-            output_dir: self.recordings_dir(),
+            output_dir,
             live: None,
             title: str_arg(args, "title").map(|t| t.chars().take(300).collect()),
         };
@@ -412,7 +416,7 @@ impl Server {
             rec.meta = Some(inbox::Meta { title: t.chars().take(300).collect(), ..Default::default() });
         }
         inbox::post(self.paths.inbox_dir.as_deref(), &rec);
-        Ok(json!({"path": path.to_string_lossy(), "active": true, "openLink": open_link(&path)}))
+        Ok(json!({"path": path.to_string_lossy(), "active": true, "openLink": open_link(&path), "warning": warning}))
     }
 
     /// Detiene la grabación; en la ventana queda como grabación sin transcribir.
@@ -508,15 +512,15 @@ impl Server {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.paths.recordings_default.clone());
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file() && audio::SUPPORTED_EXTENSIONS.contains(&extension(p).as_str()))
-                    .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // También las que quedaron en la carpeta de respaldo (la de grabaciones no se pudo crear).
+        let fallback = Some(self.paths.recordings_fallback.as_path()).filter(|f| !f.as_os_str().is_empty() && *f != dir);
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::iter::once(dir.as_path())
+            .chain(fallback)
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flat_map(|rd| rd.flatten()))
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && audio::SUPPORTED_EXTENSIONS.contains(&extension(p).as_str()))
+            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let recordings: Vec<Value> = files
             .into_iter()

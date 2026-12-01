@@ -82,6 +82,38 @@ pub fn file_title(title: &str) -> String {
     cut.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string()
 }
 
+/// Carpeta donde guardar la grabación: la pedida o, si no se puede crear (en Windows, p. ej.,
+/// «Acceso controlado a carpetas» de Defender protege Música y Documentos y responde «no se
+/// encuentra el archivo»), la de respaldo en los datos de la app. Con el respaldo, el aviso
+/// para el usuario dice por qué y dónde quedó.
+pub fn ensure_output_dir(wanted: &Path, fallback: Option<&Path>) -> Result<(PathBuf, Option<String>)> {
+    let err = match std::fs::create_dir_all(wanted) {
+        Ok(()) => return Ok((wanted.to_path_buf(), None)),
+        Err(e) => e,
+    };
+    let Some(fb) = fallback.filter(|f| *f != wanted && !f.as_os_str().is_empty()) else {
+        return Err(anyhow!(tr!("Could not create the recordings folder {}: {err}", "No se pudo crear la carpeta de grabaciones {}: {err}", wanted.display())));
+    };
+    match std::fs::create_dir_all(fb) {
+        Ok(()) => {
+            log::warn!("no se pudo crear {} ({err}); se graba en {}", wanted.display(), fb.display());
+            let note = tr!(
+                "Couldn't use the folder {} ({err}), so this recording is saved in {}. If Windows Security blocked it (Controlled folder access), allow IureTranscribe there or choose another recordings folder in Settings.",
+                "No se pudo usar la carpeta {} ({err}); esta grabación se guarda en {}. Si lo bloqueó Seguridad de Windows (Acceso controlado a carpetas), permite IureTranscribe ahí o elige otra carpeta de grabaciones en Ajustes.",
+                wanted.display(),
+                fb.display()
+            );
+            Ok((fb.to_path_buf(), Some(note)))
+        }
+        Err(e2) => Err(anyhow!(tr!(
+            "Could not create the recordings folder {} ({err}) nor {} ({e2}). Choose another recordings folder in Settings.",
+            "No se pudo crear la carpeta de grabaciones {} ({err}) ni {} ({e2}). Elige otra carpeta de grabaciones en Ajustes.",
+            wanted.display(),
+            fb.display()
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingStatus {
@@ -949,6 +981,31 @@ mod tests {
         assert_eq!(file_title("..."), "");
         assert_eq!(file_title(&"x".repeat(300)).chars().count(), 80);
         assert_eq!(file_title("a\u{0}b\nc"), "a b c");
+    }
+
+    /// Regresión (IureDesk en Windows): si la carpeta de grabaciones no se puede crear, se graba
+    /// en la de respaldo con un aviso, en vez de fallar.
+    #[test]
+    fn unusable_recordings_folder_falls_back() {
+        let tmp = std::env::temp_dir().join(format!("iuretranscribe-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Un archivo donde debería ir una carpeta: create_dir_all falla en todos los sistemas.
+        let blocker = tmp.join("Music");
+        std::fs::write(&blocker, b"x").unwrap();
+        let wanted = blocker.join("IureTranscribe");
+        let fallback = tmp.join("data").join("recordings");
+
+        let (dir, note) = ensure_output_dir(&wanted, Some(&fallback)).unwrap();
+        assert_eq!(dir, fallback);
+        assert!(dir.is_dir());
+        assert!(note.unwrap().contains(&fallback.display().to_string()));
+
+        let ok = tmp.join("ok");
+        assert_eq!(ensure_output_dir(&ok, Some(&fallback)).unwrap(), (ok.clone(), None));
+        assert!(ensure_output_dir(&wanted, None).is_err());
+        assert!(ensure_output_dir(&wanted, Some(&blocker.join("x"))).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
     /// Alimenta el hilo en vivo con un archivo de voz y comprueba que emite segmentos
     /// ordenados. Requiere IURE_TEST_MODEL e IURE_TEST_AUDIO.

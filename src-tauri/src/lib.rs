@@ -34,6 +34,8 @@ pub struct AppState {
     /// Carpeta de modelos incluidos en el instalador (recursos), si existe.
     bundled_models_dir: Option<PathBuf>,
     recordings_default: PathBuf,
+    /// Dónde grabar si la carpeta de grabaciones no se puede crear.
+    recordings_fallback: PathBuf,
     recorder: Arc<Recorder>,
     settings: Arc<Mutex<Settings>>,
     downloads: Arc<Downloads>,
@@ -724,6 +726,14 @@ fn inbox_ack(state: State<'_, AppState>, files: Vec<String>) -> usize {
     inbox::ack(&inbox_dir(&state.jobs_path), &files)
 }
 
+/// Carpeta de respaldo de las grabaciones, en los datos de la app (siempre se puede escribir).
+fn recordings_fallback(data_dir: &Path) -> PathBuf {
+    if data_dir.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    data_dir.join("recordings")
+}
+
 fn recordings_dir(state: &AppState) -> PathBuf {
     let settings = state.settings.lock().unwrap();
     match settings.recordings_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
@@ -799,11 +809,17 @@ async fn start_recording(app: AppHandle, state: State<'_, AppState>, speakers: O
         }
         None => None,
     };
+    let (output_dir, dir_note) =
+        recorder::ensure_output_dir(&recordings_dir(&state), Some(&state.recordings_fallback)).map_err(|e| format!("{e:#}"))?;
+    let live_note = match (live_note, dir_note) {
+        (Some(a), Some(b)) => Some(format!("{b} {a}")),
+        (a, b) => b.or(a),
+    };
     let opts = recorder::StartOptions {
         capture_mic: settings.record_mic,
         mic_device: settings.mic_device.clone(),
         capture_system: settings.record_system,
-        output_dir: recordings_dir(&state),
+        output_dir,
         live,
         title: None,
     };
@@ -1571,6 +1587,7 @@ pub fn run_mcp() -> i32 {
             models_dir: data_dir.join("models"),
             bundled_models_dir,
             recordings_default: dirs::audio_dir().unwrap_or_else(|| data_dir.clone()).join("IureTranscribe"),
+            recordings_fallback: recordings_fallback(&data_dir),
             inbox_dir: (!data_dir.as_os_str().is_empty()).then(|| inbox_dir(&data_dir.join("jobs.json"))),
             jobs_path: data_dir.join("jobs.json"),
         },
@@ -1725,6 +1742,7 @@ pub fn run() {
                 jobs_path: data_dir.join("jobs.json"),
                 bundled_models_dir,
                 recordings_default: dirs::audio_dir().unwrap_or_else(|| data_dir.clone()).join("IureTranscribe"),
+                recordings_fallback: recordings_fallback(&data_dir),
                 recorder: Arc::new(Recorder::default()),
                 models_dir,
                 settings: Arc::new(Mutex::new(settings)),
