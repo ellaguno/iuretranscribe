@@ -92,7 +92,13 @@ struct Server {
     recorder: crate::recorder::Recorder,
     /// Datos de la reunión recibidos en `transcribe_file`, por ruta del audio.
     metas: Mutex<HashMap<PathBuf, Meta>>,
+    /// Segmentos de la transcripción en vivo de la grabación en curso (`None` si se graba sin
+    /// transcribir en vivo o no se está grabando).
+    live: Mutex<Option<LiveSegments>>,
 }
+
+/// Lo que va transcribiendo el hilo en vivo mientras se graba.
+type LiveSegments = Arc<Mutex<Vec<Segment>>>;
 
 pub fn serve(settings: Settings, paths: Paths) -> i32 {
     mcp_server::serve(Server {
@@ -103,6 +109,7 @@ pub fn serve(settings: Settings, paths: Paths) -> i32 {
         seq: AtomicU64::new(1),
         recorder: crate::recorder::Recorder::default(),
         metas: Mutex::new(HashMap::new()),
+        live: Mutex::new(None),
     })
 }
 
@@ -169,6 +176,12 @@ impl Server {
     fn transcribe_file(&self, args: &Value, call: &Call) -> Result<Value> {
         let input = input_path(args)?;
         let mut settings = self.settings();
+        // La grabación ya se transcribió mientras se grababa: se devuelve eso, sin repetir.
+        if args.get("reuse_live").and_then(Value::as_bool) == Some(true) {
+            if let Some(result) = crate::saved_transcript(&settings, &input) {
+                return self.reuse_transcript(&input, result, args, call);
+            }
+        }
         if let Some(l) = str_arg(args, "language") {
             settings.language = l.to_ascii_lowercase();
         }
@@ -282,6 +295,80 @@ impl Server {
         self.wait_and_report(&job_id, &job, args, call, 0)
     }
 
+    /// `transcribe_file` con `reuse_live` y una transcripción ya escrita (la que se hizo en vivo
+    /// al grabar): guarda los datos de la reunión y la devuelve como un trabajo terminado (el
+    /// resto del texto se lee con `transcription_status`, como siempre).
+    fn reuse_transcript(&self, input: &Path, result: crate::TranscriptResult, args: &Value, call: &Call) -> Result<Value> {
+        let meta = Meta::from_args(args);
+        if !meta.is_empty() {
+            self.metas.lock().unwrap_or_else(|e| e.into_inner()).insert(input.to_path_buf(), meta.clone());
+            // Sin estado: sólo añade los datos de la reunión al trabajo de la ventana.
+            let mut rec = Record::new(input, None);
+            rec.meta = Some(meta);
+            inbox::post(self.paths.inbox_dir.as_deref(), &rec);
+        }
+        log::info!("MCP: {} ya estaba transcrito (en vivo); no se repite", input.display());
+        let job_id = format!("t{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let job = Arc::new(Job {
+            input: input.to_path_buf(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            percent: AtomicI32::new(100),
+            stage: Mutex::new("done".into()),
+            done: Mutex::new(Some(Ok(reused_done(input, &result)))),
+            finished: Condvar::new(),
+        });
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id.clone(), job.clone());
+        self.wait_and_report(&job_id, &job, args, call, 0)
+    }
+
+    /// Transcripción en vivo de una grabación por MCP, según los ajustes (lo mismo que al grabar
+    /// en la ventana, sin separar hablantes). Devuelve las opciones, dónde se acumulan los
+    /// segmentos y, si está activada pero no se pudo, por qué.
+    fn live_options(&self, settings: &Settings) -> (Option<(crate::recorder::LiveOptions, LiveSegments)>, Option<String>) {
+        if !settings.live_transcription {
+            return (None, None);
+        }
+        let Some(model_path) = models::resolve(&self.paths.models_dir, self.paths.bundled_models_dir.as_deref(), &settings.model_id) else {
+            return (
+                None,
+                Some(tr!(
+                    "Live transcription disabled: the selected model is not downloaded.",
+                    "Transcripción en vivo desactivada: el modelo seleccionado no está descargado."
+                )),
+            );
+        };
+        // Variantes CUDA/Vulkan: se sondea la GPU antes de cargar el modelo. Si la sonda falla
+        // se graba de todos modos, sin transcribir en vivo.
+        let use_gpu = match gpu::effective_use_gpu_headless(&self.settings, &self.paths.settings_path, &model_path, settings.use_gpu) {
+            Ok(g) => g,
+            Err(e) => return (None, Some(tr!("Live transcription disabled: {e}", "Transcripción en vivo desactivada: {e}"))),
+        };
+        let segments: LiveSegments = Arc::new(Mutex::new(Vec::new()));
+        let sink = segments.clone();
+        let corrector = vocab::Corrector::from_settings(settings);
+        let live = crate::recorder::LiveOptions {
+            engine: self.engine.clone(),
+            options: transcribe::Options {
+                job_id: "live".into(),
+                input: PathBuf::new(),
+                model_path,
+                language: settings.language.clone(),
+                translate: settings.translate,
+                use_gpu,
+                threads: settings.threads,
+                beam_size: 1,
+                initial_prompt: vocab::initial_prompt(settings),
+            },
+            chunk_secs: settings.live_chunk_secs.clamp(3.0, 30.0),
+            on_segment: Arc::new(move |mut seg: Segment| {
+                seg.text = corrector.apply(&seg.text);
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(seg);
+            }),
+            speakers: None,
+        };
+        (Some((live, segments)), None)
+    }
+
     fn transcription_status(&self, args: &Value, call: &Call) -> Result<Value> {
         let job_id = str_arg(args, "job_id").ok_or_else(|| anyhow!(tr!("Missing job_id", "Falta job_id")))?.to_string();
         let job = self.jobs.lock().unwrap().get(&job_id).cloned().ok_or_else(|| {
@@ -392,8 +479,8 @@ impl Server {
             .unwrap_or_else(|| self.paths.recordings_default.clone())
     }
 
-    /// Empieza a grabar con los ajustes de la app (sin transcripción en vivo: se transcribe al
-    /// terminar). Error si ya hay una grabación en este proceso.
+    /// Empieza a grabar con los ajustes de la app, también el de transcribir en vivo mientras se
+    /// graba (como en la ventana). Error si ya hay una grabación en este proceso.
     fn start_recording(&self, args: &Value) -> Result<Value> {
         if self.recorder.status().active {
             return Err(anyhow!(tr!("A recording is already in progress.", "Ya hay una grabación en curso.")));
@@ -401,34 +488,57 @@ impl Server {
         let settings = self.settings();
         let (output_dir, warning) =
             crate::recorder::ensure_output_dir(&self.recordings_dir(), Some(&self.paths.recordings_fallback))?;
+        let (live, live_note) = self.live_options(&settings);
+        let (live, segments) = live.unzip();
+        let is_live = live.is_some();
+        let warning = match (warning, live_note) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        };
         let opts = crate::recorder::StartOptions {
             capture_mic: settings.record_mic,
             mic_device: settings.mic_device.clone(),
             capture_system: settings.record_system,
             output_dir,
-            live: None,
+            live,
             title: str_arg(args, "title").map(|t| t.chars().take(300).collect()),
         };
         let path = self.recorder.start(opts)?;
-        log::info!("MCP: grabando en {}", path.display());
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = segments;
+        log::info!("MCP: grabando en {}{}", path.display(), if is_live { " (con transcripción en vivo)" } else { "" });
         let mut rec = Record::new(&path, Some("recording"));
         if let Some(t) = str_arg(args, "title").map(str::trim).filter(|t| !t.is_empty()) {
             rec.meta = Some(inbox::Meta { title: t.chars().take(300).collect(), ..Default::default() });
         }
         inbox::post(self.paths.inbox_dir.as_deref(), &rec);
-        Ok(json!({"path": path.to_string_lossy(), "active": true, "openLink": open_link(&path), "warning": warning}))
+        Ok(json!({"path": path.to_string_lossy(), "active": true, "openLink": open_link(&path), "warning": warning, "live": is_live}))
     }
 
-    /// Detiene la grabación; en la ventana queda como grabación sin transcribir.
+    /// Detiene la grabación. Si se transcribió en vivo y los ajustes dicen que esa transcripción
+    /// es la final, se escribe junto al audio (como al detener en la ventana) y la respuesta lleva
+    /// `liveTranscript: true`; si no, en la ventana queda como grabación sin transcribir.
     fn stop_recording(&self) -> Result<Value> {
+        // Se toma antes de detener: si detener falla, no queda para la siguiente grabación.
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // `stop` espera a que el hilo en vivo transcriba lo pendiente.
         let res = self.recorder.stop()?;
         let path = PathBuf::from(&res.path);
-        let mut rec = Record::new(&path, Some("recorded"));
+        let settings = self.settings();
+        let segments = live.map(|l| std::mem::take(&mut *l.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
+        let result = if settings.live_is_final {
+            live_result(&settings, &path, segments, res.duration_secs)
+        } else {
+            None
+        };
+        let transcribed = result.is_some();
+        let mut rec = Record::new(&path, Some(if transcribed { "done" } else { "recorded" }));
         rec.size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
         rec.duration_secs = Some(res.duration_secs).filter(|d| d.is_finite());
+        rec.result = result;
         inbox::post(self.paths.inbox_dir.as_deref(), &rec);
         let mut v = serde_json::to_value(&res)?;
         v["openLink"] = json!(open_link(&path));
+        v["liveTranscript"] = json!(transcribed);
         Ok(v)
     }
 
@@ -556,6 +666,51 @@ impl Server {
             "corrections": s.corrections.len(),
         }))
     }
+}
+
+/// La transcripción en vivo de una grabación como resultado final: ordena los segmentos y
+/// escribe las salidas junto al audio (lo que hace la ventana con `save_live_transcript`).
+/// `None` si no hay segmentos o no se pudo escribir (entonces se transcribe al terminar).
+fn live_result(settings: &Settings, audio: &Path, mut segments: Vec<Segment>, duration_secs: f64) -> Option<crate::TranscriptResult> {
+    segments.retain(|s| !s.text.trim().is_empty());
+    if segments.is_empty() {
+        return None;
+    }
+    segments.sort_by_key(|s| s.start_ms);
+    let (outputs, output_dir, base_name) = match crate::write_outputs(settings, audio, &segments) {
+        Ok(o) => o,
+        Err(e) => {
+            log::warn!("MCP: no se pudo guardar la transcripción en vivo de {}: {e}", audio.display());
+            return None;
+        }
+    };
+    log::info!("MCP: transcripción en vivo de {} guardada ({} segmentos)", audio.display(), segments.len());
+    Some(crate::TranscriptResult {
+        job_id: String::new(),
+        text: subtitles::to_plain(&segments),
+        segments,
+        audio_secs: if duration_secs.is_finite() { duration_secs.max(0.0) } else { 0.0 },
+        elapsed_secs: 0.0,
+        outputs,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        base_name,
+        detected_language: None,
+    })
+}
+
+/// Una transcripción ya escrita, con la forma de un trabajo terminado.
+fn reused_done(input: &Path, result: &crate::TranscriptResult) -> Done {
+    let summary = json!({
+        "status": "done",
+        "audioSecs": (result.audio_secs * 10.0).round() / 10.0,
+        "elapsedSecs": 0.0,
+        "detectedLanguage": result.detected_language,
+        "segments": result.segments.len(),
+        "outputs": result.outputs.iter().map(|o| json!({"format": o.format, "path": o.path})).collect::<Vec<_>>(),
+        "openLink": open_link(input),
+        "reused": true,
+    });
+    Done { summary, plain: transcript_text(&result.segments, false), stamped: transcript_text(&result.segments, true) }
 }
 
 /// Texto de la transcripción, una línea por segmento (con el hablante si se distinguió) y,
@@ -756,6 +911,9 @@ fn tools() -> Value {
                     "timestamps": timestamps,
                     "wait_seconds": wait,
                     "max_chars": max_chars,
+                    "reuse_live": {"type": "boolean", "description": lang::pick(
+                        "If this audio already has a transcript (for example the live one made while it was recorded), return it instead of transcribing again.",
+                        "Si este audio ya tiene transcripción (por ejemplo, la que se hizo en vivo al grabarlo), devolverla en vez de transcribir otra vez.")},
                     "title": text("Meeting title (optional; shown in the app and used for the summary and minutes).", "Título de la reunión (opcional; se ve en la app y se usa para el resumen y la minuta)."),
                     "date": text("Meeting date and time, as text (optional).", "Fecha y hora de la reunión, como texto (opcional)."),
                     "place": text("Place or platform of the meeting (optional).", "Lugar o plataforma de la reunión (opcional)."),
@@ -848,8 +1006,8 @@ fn tools() -> Value {
             "name": "start_recording",
             "title": lang::pick("Start recording", "Empezar a grabar"),
             "description": lang::pick(
-                "Starts recording a meeting (microphone and/or system audio, as set in the app) into the recordings folder. Only one at a time. The recording lives in this process: keep the client open and call stop_recording when done.",
-                "Empieza a grabar una reunión (micrófono y/o audio del sistema, según la app) en la carpeta de grabaciones. Una a la vez. La grabación vive en este proceso: mantén abierto el cliente y llama a stop_recording al terminar."),
+                "Starts recording a meeting (microphone and/or system audio, as set in the app) into the recordings folder. Only one at a time. The recording lives in this process: keep the client open and call stop_recording when done. If the app is set to transcribe while recording, it does so here too (live: true in the response).",
+                "Empieza a grabar una reunión (micrófono y/o audio del sistema, según la app) en la carpeta de grabaciones. Una a la vez. La grabación vive en este proceso: mantén abierto el cliente y llama a stop_recording al terminar. Si la app tiene activado transcribir mientras se graba, aquí también lo hace (live: true en la respuesta)."),
             "inputSchema": {"type": "object", "properties": {
                 "title": {"type": "string", "description": lang::pick(
                     "Meeting name: the audio file is named after it (instead of «Recording <date>»).",
@@ -877,8 +1035,8 @@ fn tools() -> Value {
             "name": "stop_recording",
             "title": lang::pick("Stop recording", "Detener la grabación"),
             "description": lang::pick(
-                "Stops and saves the recording; returns its path and duration (then transcribe it with transcribe_file).",
-                "Detiene y guarda la grabación; devuelve su ruta y duración (después transcríbela con transcribe_file)."),
+                "Stops and saves the recording; returns its path and duration. liveTranscript: true means it was transcribed while recording and the transcript is already written: get it with transcribe_file and reuse_live: true. Otherwise transcribe it with transcribe_file.",
+                "Detiene y guarda la grabación; devuelve su ruta y duración. liveTranscript: true significa que se transcribió mientras se grababa y la transcripción ya está escrita: pídela con transcribe_file y reuse_live: true. Si no, transcríbela con transcribe_file."),
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
         },
@@ -958,6 +1116,47 @@ mod tests {
         assert_eq!(a.as_deref(), Some(audio.as_path()));
         assert!(locate_transcript(&settings, &dir.join("Junta.pdf")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seg(start_ms: i64, text: &str) -> Segment {
+        Segment { start_ms, end_ms: start_ms + 1500, text: text.into(), speaker: None }
+    }
+
+    /// Regresión (2026-12-09): grabar por MCP (IureDesk) no transcribía en vivo aunque la app lo
+    /// tuviera activado. Al detener, la transcripción en vivo se escribe junto al audio…
+    #[test]
+    fn live_transcript_is_written_next_to_the_recording() {
+        let dir = std::env::temp_dir().join(format!("iuret-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("Junta.wav");
+        std::fs::write(&audio, b"x").unwrap();
+        let settings = Settings::default();
+        assert!(live_result(&settings, &audio, vec![], 3.0).is_none(), "sin segmentos no hay transcripción");
+        assert!(live_result(&settings, &audio, vec![seg(0, "  ")], 3.0).is_none());
+        assert!(crate::saved_transcript(&settings, &audio).is_none());
+        // Llegan desordenados (dos fuentes): quedan por hora.
+        let r = live_result(&settings, &audio, vec![seg(4000, "mundo"), seg(1000, "Hola")], f64::NAN).unwrap();
+        assert_eq!(r.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Hola", "mundo"]);
+        assert_eq!(r.audio_secs, 0.0);
+        assert!(!r.outputs.is_empty() && r.outputs.iter().all(|o| Path::new(&o.path).is_file()));
+        // …y otro proceso (`transcribe_file` con `reuse_live`) la encuentra en el disco.
+        let saved = crate::saved_transcript(&settings, &audio).unwrap();
+        let done = reused_done(&audio, &saved);
+        assert_eq!(done.summary["status"], "done");
+        assert_eq!(done.summary["reused"], true);
+        assert!(done.stamped.starts_with("[00:00:01] Hola"), "{}", done.stamped);
+        assert!(done.plain.contains("mundo"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_recording_is_published_in_the_schema() {
+        let tools = tools();
+        let find = |n: &str| tools.as_array().and_then(|a| a.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(n))).cloned().unwrap_or_default();
+        assert!(find("transcribe_file").pointer("/inputSchema/properties/reuse_live").is_some());
+        assert!(find("start_recording")["description"].as_str().unwrap_or("").contains("live"));
+        assert!(find("stop_recording")["description"].as_str().unwrap_or("").contains("liveTranscript"));
     }
 
     #[test]

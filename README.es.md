@@ -193,7 +193,7 @@ que el agente decide leer.
 | `list_recordings` | Las últimas grabaciones hechas con la app, con su duración y si ya están transcritas |
 | `transcription_setup` | Modelo, idioma, formatos y modelos descargados |
 | `generate_document` | Redacta el resumen (`kind: "summary"`) o la minuta (`"minutes"`) con las instrucciones y la llave de OpenRouter de la app, lo guarda junto a la transcripción (`<nombre>_resumen.md` / `_minuta.md`) y devuelve `{kind, path, content}`; sin IA configurada devuelve un error |
-| `start_recording`, `recording_status`, `pause_recording`, `stop_recording` | Graban una reunión sin abrir la ventana (los usa IureDesk) |
+| `start_recording`, `recording_status`, `pause_recording`, `stop_recording` | Graban una reunión sin abrir la ventana (los usa IureDesk); si la app transcribe mientras graba, aquí también |
 
 Usa el modelo, el idioma, el vocabulario propio y las correcciones de Ajustes. El modelo tiene
 que estar descargado (sección Modelos). El registro va a `iuretranscribe-mcp.log`.

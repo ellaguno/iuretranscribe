@@ -1,6 +1,6 @@
 [package]
 name = "iuretranscribe"
-version = "0.8.8"
+version = "0.8.9"
 description = "Transcripción de audio y video con Whisper, con resumen y minuta"
 authors = ["Iurefficient"]
 edition = "2021"
