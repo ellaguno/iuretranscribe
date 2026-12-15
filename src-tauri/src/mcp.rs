@@ -177,7 +177,7 @@ impl Server {
         let input = input_path(args)?;
         let mut settings = self.settings();
         // La grabación ya se transcribió mientras se grababa: se devuelve eso, sin repetir.
-        if args.get("reuse_live").and_then(Value::as_bool) == Some(true) {
+        if wants_reuse(args) {
             if let Some(result) = crate::saved_transcript(&settings, &input) {
                 return self.reuse_transcript(&input, result, args, call);
             }
@@ -698,6 +698,11 @@ fn live_result(settings: &Settings, audio: &Path, mut segments: Vec<Segment>, du
     })
 }
 
+/// `reuse_live: true` en `transcribe_file` (opcional: sin él, o con otra cosa, se transcribe).
+fn wants_reuse(args: &Value) -> bool {
+    args.get("reuse_live").and_then(Value::as_bool) == Some(true)
+}
+
 /// Una transcripción ya escrita, con la forma de un trabajo terminado.
 fn reused_done(input: &Path, result: &crate::TranscriptResult) -> Done {
     let summary = json!({
@@ -709,6 +714,8 @@ fn reused_done(input: &Path, result: &crate::TranscriptResult) -> Done {
         "outputs": result.outputs.iter().map(|o| json!({"format": o.format, "path": o.path})).collect::<Vec<_>>(),
         "openLink": open_link(input),
         "reused": true,
+        // Lo que lee IureDesk: la transcripción es la que se hizo mientras se grababa.
+        "live": true,
     });
     Done { summary, plain: transcript_text(&result.segments, false), stamped: transcript_text(&result.segments, true) }
 }
@@ -912,7 +919,7 @@ fn tools() -> Value {
                     "wait_seconds": wait,
                     "max_chars": max_chars,
                     "reuse_live": {"type": "boolean", "description": lang::pick(
-                        "If this audio already has a transcript (for example the live one made while it was recorded), return it instead of transcribing again.",
+                        "If this audio already has a transcript (for example the live one made while it was recorded), return it at once (status: done, live: true, with text, totalChars, audioSecs, outputs and openLink) instead of transcribing again.",
                         "Si este audio ya tiene transcripción (por ejemplo, la que se hizo en vivo al grabarlo), devolverla en vez de transcribir otra vez.")},
                     "title": text("Meeting title (optional; shown in the app and used for the summary and minutes).", "Título de la reunión (opcional; se ve en la app y se usa para el resumen y la minuta)."),
                     "date": text("Meeting date and time, as text (optional).", "Fecha y hora de la reunión, como texto (opcional)."),
@@ -1019,8 +1026,8 @@ fn tools() -> Value {
             "name": "recording_status",
             "title": lang::pick("Recording status", "Estado de la grabación"),
             "description": lang::pick(
-                "Whether it is recording, elapsed seconds (pauses excluded), input levels, paused and the file path.",
-                "Si está grabando, segundos transcurridos (sin las pausas), niveles de entrada, si está en pausa y la ruta del archivo."),
+                "Whether it is recording, elapsed seconds (pauses excluded), input levels, paused and the file path. live: true while it transcribes as it records; livePendingSecs is how many seconds of audio the live transcript is behind.",
+                "Si está grabando, segundos transcurridos (sin las pausas), niveles de entrada, si está en pausa y la ruta del archivo. live: true mientras transcribe a la vez que graba; livePendingSecs son los segundos de audio que la transcripción en vivo lleva de retraso."),
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": read_only,
         },
@@ -1145,6 +1152,15 @@ mod tests {
         let done = reused_done(&audio, &saved);
         assert_eq!(done.summary["status"], "done");
         assert_eq!(done.summary["reused"], true);
+        // La forma que espera IureDesk de `transcribe_file` con `reuse_live`.
+        let mut v = done.summary.clone();
+        add_text(&mut v, &done.stamped, 0, 1000, "");
+        assert_eq!(v["live"], true);
+        assert_eq!(v["totalChars"], done.stamped.chars().count());
+        assert!(v["text"].as_str().unwrap().contains("mundo"));
+        assert!(v["audioSecs"].is_number());
+        assert!(v["outputs"].as_array().is_some_and(|o| !o.is_empty() && o.iter().all(|x| x["format"].is_string() && x["path"].is_string())));
+        assert!(v["openLink"].as_str().unwrap().starts_with("iuretranscribe://open?path="));
         assert!(done.stamped.starts_with("[00:00:01] Hola"), "{}", done.stamped);
         assert!(done.plain.contains("mundo"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1157,6 +1173,26 @@ mod tests {
         assert!(find("transcribe_file").pointer("/inputSchema/properties/reuse_live").is_some());
         assert!(find("start_recording")["description"].as_str().unwrap_or("").contains("live"));
         assert!(find("stop_recording")["description"].as_str().unwrap_or("").contains("liveTranscript"));
+        let status = find("recording_status")["description"].as_str().unwrap_or("").to_string();
+        assert!(status.contains("live") && status.contains("livePendingSecs"), "{status}");
+    }
+
+    /// `recording_status` lleva `live` y `livePendingSecs` con esos nombres (los lee IureDesk).
+    #[test]
+    fn recording_status_carries_the_live_fields() {
+        let v = serde_json::to_value(crate::recorder::Recorder::default().status()).unwrap();
+        assert_eq!(v["live"], false);
+        assert_eq!(v["livePendingSecs"], 0.0);
+        assert_eq!(v["active"], false);
+    }
+
+    /// `reuse_live` sólo cuenta si es `true`; los clientes viejos no lo mandan.
+    #[test]
+    fn reuse_live_is_optional() {
+        assert!(wants_reuse(&json!({"path": "/a.wav", "reuse_live": true})));
+        for old in [json!({"path": "/a.wav"}), json!({"reuse_live": false}), json!({"reuse_live": "true"}), json!({"reuse_live": 1}), json!(null)] {
+            assert!(!wants_reuse(&old), "{old}");
+        }
     }
 
     #[test]

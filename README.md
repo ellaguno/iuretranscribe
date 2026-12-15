@@ -193,7 +193,7 @@ the agent chooses to read does.
 | `list_recordings` | The latest recordings made with the app, with duration and whether they are transcribed |
 | `transcription_setup` | Model, language, formats and downloaded models |
 | `generate_document` | Writes the summary (`kind: "summary"`) or the minutes (`"minutes"`) with the app's prompts and OpenRouter key, saves it next to the transcript (`<name>_summary.md` / `_minutes.md`) and returns `{kind, path, content}`; with no AI configured it returns an error |
-| `start_recording`, `recording_status`, `pause_recording`, `stop_recording` | Record a meeting without opening the window (used by IureDesk) |
+| `start_recording`, `recording_status`, `pause_recording`, `stop_recording` | Record a meeting without opening the window (used by IureDesk); if the app transcribes while recording, so does this (`live`, `livePendingSecs`) |
 
 It uses the model, language, custom vocabulary and corrections from Settings. The model must
 be downloaded (Models section). The log goes to `iuretranscribe-mcp.log`.
