@@ -119,6 +119,12 @@ export function metaFilled(m: JobMeta): boolean {
 
 /** Resultado de guardar un trabajo en Iurefficient (carpeta WebDAV, proyecto o CRM). */
 export interface IureSaved {
+  /**
+   * Instancia (`host[:puerto]`) donde quedó. La minuta, el resumen y los compromisos
+   * se piden a ella aunque Ajustes ya use otra. Los trabajos guardados antes no la
+   * tienen: van a la de Ajustes.
+   */
+  instance?: string;
   /** Carpeta WebDAV, o etiqueta del destino (p. ej. «Proyecto EXP-001 · Cliente»). */
   folder: string;
   webUrl: string;
@@ -1103,7 +1109,7 @@ export async function saveToCase(job: Job, caseId: string, caseTitle: string, in
   try {
     const transcriptPath = transcriptPathOf(job);
     const res = await api.iureUploadToCase({ jobId: job.id, caseId, files, transcriptPath, hours, hoursDescription: hours ? t("toast.meeting", { name: job.name }) : null });
-    job.iure = { mode: "case", folder: caseTitle, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), caseId, caseTitle, documents: res.documents, timeEntryId: res.timeEntryId, composed: [] };
+    job.iure = { instance: res.instance, mode: "case", folder: caseTitle, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), caseId, caseTitle, documents: res.documents, timeEntryId: res.timeEntryId, composed: [] };
     toast(tn("toast.savedToCase", res.documents.length, { title: caseTitle, hours: res.timeEntryId ? t("toast.hoursLogged") : "" }), "success", 6000);
     autoComposeMinutes(job); // en segundo plano
     return true;
@@ -1135,7 +1141,7 @@ export async function saveToCrm(job: Job, kind: IureCrmKind, id: string, name: s
       durationMinutes: withActivity ? minutes : null,
     });
     const label = `${kind === "lead" ? t("toast.lead") : t("toast.opportunity")} · ${name}`;
-    job.iure = { mode: "crm", folder: label, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), documents: res.documents, crm: { kind, id, name, activityId: res.activityId } };
+    job.iure = { instance: res.instance, mode: "crm", folder: label, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), documents: res.documents, crm: { kind, id, name, activityId: res.activityId } };
     toast(t("toast.attached", { label, activity: res.activityId ? t("toast.activityLogged") : "" }), "success", 6000);
     return true;
   } catch (e) {
@@ -1162,8 +1168,10 @@ export async function uploadTranscriptOnly(job: Job, caseId: string | null, case
   try {
     const res = await api.iureUploadToCase({ jobId: job.id, caseId, files: [path], transcriptPath: path, hours: null, hoursDescription: null });
     const label = caseTitle ?? t("toast.generalNoProject");
-    const prev = job.iure;
+    // Lo de otra instancia no se mezcla: sus documentos y minutas no existen en esta.
+    const prev = job.iure && (job.iure.instance ?? res.instance) === res.instance ? job.iure : undefined;
     job.iure = {
+      instance: res.instance,
       mode: "case",
       folder: prev?.mode === "webdav" ? prev.folder : label,
       webUrl: res.webUrl,
@@ -1191,10 +1199,10 @@ export function iureTranscriptDoc(job: Job): IureDocRef | undefined {
 }
 
 /** Espera a que la instancia tenga texto del documento (extracción asíncrona) y devuelve las opciones. */
-export async function iureWaitAiOptions(docId: string, tries = 10): Promise<IureAiOptions> {
+export async function iureWaitAiOptions(docId: string, tries = 10, instance?: string): Promise<IureAiOptions> {
   let last: IureAiOptions | null = null;
   for (let i = 0; i < tries; i++) {
-    last = await api.iureAiOptions(docId);
+    last = await api.iureAiOptions(docId, instance);
     if (last.canGenerate || last.reason !== "no_text") return last;
     await new Promise((r) => setTimeout(r, 3000));
   }
@@ -1217,7 +1225,7 @@ export async function composeWithIurefficient(job: Job, blueprint: { id: string;
       title: `${blueprint.name} · ${job.name.replace(/\.[^.]+$/, "")}`,
       attendees,
       extraInstructions: metaToContext(job.meta) || null,
-    });
+    }, job.iure.instance);
     if (!job.iure.composed) job.iure.composed = [];
     job.iure.composed.push({ taskId, blueprintId: blueprint.id, blueprintName: blueprint.name, genre: blueprint.genre, documentId: null, link: null, localPath: null, state: "PENDING", section: null, current: 0, total: 0, error: null, startedAt: Date.now() });
     toast(t("toast.generating", { name: blueprint.name }), "info", 4000);
@@ -1239,7 +1247,7 @@ export async function summaryWithIurefficient(job: Job): Promise<boolean> {
   if (job.summary.status === "loading") return false;
   job.summary = { status: "loading" };
   try {
-    const res = await api.iureSummaryViaChat(transcript.id, job.result!.outputDir, job.result!.baseName);
+    const res = await api.iureSummaryViaChat(transcript.id, job.result!.outputDir, job.result!.baseName, job.iure?.instance);
     job.summary = { status: "done", content: res.content, path: res.path };
     toast(t("toast.summaryDone"), "success", 6000);
     notify("IureTranscribe", t("toast.summaryDoneNotify", { name: job.name }));
@@ -1256,7 +1264,7 @@ export async function autoComposeMinutes(job: Job) {
   const transcript = iureTranscriptDoc(job);
   if (!transcript || !app.settings?.iureAutoCompose) return;
   try {
-    const o = await iureWaitAiOptions(transcript.id);
+    const o = await iureWaitAiOptions(transcript.id, 10, job.iure?.instance);
     if (!o.canGenerate) {
       toast(o.reason === "no_text" ? t("toast.noTextYet") : t("toast.cannotGenerate"), "info", 8000);
       return;
@@ -1282,7 +1290,7 @@ export function pollCompose(job: Job) {
     if (!pending.length || !job.iure) return stopComposePoll(job.id);
     for (const c of pending) {
       try {
-        const st = await api.iureComposeStatus(c.taskId);
+        const st = await api.iureComposeStatus(c.taskId, job.iure.instance);
         c.state = st.state;
         c.section = st.section;
         c.current = st.current;
@@ -1322,7 +1330,7 @@ export async function downloadComposed(job: Job, c: ComposedDoc) {
   const base = job.result.baseName;
   const slug = c.blueprintName.toLowerCase().replace(/[^a-z0-9áéíóúñü]+/gi, "-").replace(/^-|-$/g, "");
   try {
-    c.localPath = await api.iureDownloadDocument(c.documentId, job.result.outputDir, `${base}_${slug}`);
+    c.localPath = await api.iureDownloadDocument(c.documentId, job.result.outputDir, `${base}_${slug}`, job.iure?.instance);
     if (/\.(md|markdown|txt)$/i.test(c.localPath)) {
       const content = await api.readTextFile(c.localPath);
       const slot = /resumen|summary|síntesis|sintesis/i.test(`${c.genre} ${c.blueprintName}`) ? job.summary : job.minutes;
@@ -1383,7 +1391,7 @@ export async function saveToIurefficient(job: Job, folder: string, includeMedia:
   job.iureUpload = { fileName: "", index: 0, totalFiles: files.length, sent: 0, total: 0 };
   try {
     const res = await api.iureUpload(job.id, folder, files);
-    job.iure = { folder: res.folder, webUrl: res.webUrl, files: res.uploaded.map((u) => u.fileName), savedAt: Date.now() };
+    job.iure = { instance: res.instance, folder: res.folder, webUrl: res.webUrl, files: res.uploaded.map((u) => u.fileName), savedAt: Date.now() };
     if (app.settings) app.settings.iureLastFolder = res.folder;
     const versions = res.uploaded.filter((u) => !u.created).length;
     const renamed = res.uploaded.filter((u) => u.renamedFrom);

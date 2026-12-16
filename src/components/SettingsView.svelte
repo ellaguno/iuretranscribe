@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, type AgentsStatus, type AppId, type CopilotStatus, type CopilotToken, type Correction } from "../lib/api";
+  import { api, type AgentsStatus, type AppId, type CopilotStatus, type CopilotToken, type Correction, type IureAccount } from "../lib/api";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { app, refreshApps, refreshIureSession, saveSettings, toast } from "../lib/state.svelte";
@@ -91,6 +91,47 @@
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   });
+
+  // Cuentas de Iurefficient registradas en el equipo (por cualquier app de la suite).
+  let accounts = $state<IureAccount[]>([]);
+  const accountKey = (a: IureAccount) => `${a.domain}|${a.email}`;
+  let selectedAccount = $derived(accounts.find((a) => a.current) ? accountKey(accounts.find((a) => a.current)!) : "");
+  let switching = $state(false);
+  async function refreshAccounts() {
+    try {
+      accounts = await api.iureAccounts();
+    } catch {
+      accounts = [];
+    }
+  }
+  $effect(() => {
+    void app.iureSession?.loggedIn;
+    void refreshAccounts();
+  });
+  /** Otra cuenta registrada, o «Otra instancia…» (vacía los campos para escribirla). */
+  async function chooseAccount(key: string) {
+    switching = true;
+    clearTimeout(saveTimer);
+    iureResult = null;
+    totpToken = null;
+    loginPassword = "";
+    loginTotp = "";
+    try {
+      const a = accounts.find((x) => accountKey(x) === key);
+      if (a) {
+        app.settings = await api.iureSelectAccount(a.domain, a.email);
+      } else {
+        // Sin dominio ni correo no hay cuenta: no se toca el llavero de la anterior.
+        await saveSettings({ iureDomain: "", iureEmail: "", iureAppPassword: "" });
+      }
+      await refreshIureSession();
+      await refreshAccounts();
+    } catch (e) {
+      toast(String(e), "error", 8000);
+    } finally {
+      switching = false;
+    }
+  }
 
   let showKey = $state(false);
   let showIurePass = $state(false);
@@ -246,6 +287,18 @@
       {/if}
     </div>
     <p class="hint">{t("settings.accountHint", { case: app.iureSession?.terminology?.case ?? t("term.case") })}</p>
+    {#if accounts.length}
+      <div class="field">
+        <label for="iure-account">{t("settings.iureAccount")}</label>
+        <select id="iure-account" class="input" value={selectedAccount} disabled={switching} onchange={(e) => chooseAccount((e.target as HTMLSelectElement).value)}>
+          {#each accounts as a (accountKey(a))}
+            <option value={accountKey(a)}>{(a.alias || a.domain) + " — " + a.email + (a.isDefault ? t("settings.iureAccountDefault") : "")}</option>
+          {/each}
+          <option value="">{t("settings.iureAccountOther")}</option>
+        </select>
+        <p class="hint">{t("settings.iureAccountHint")}</p>
+      </div>
+    {/if}
     <div class="grid2">
       <div class="field">
         <label for="iure-domain">{t("settings.domain")}</label>

@@ -41,8 +41,9 @@ pub struct AppState {
     downloads: Arc<Downloads>,
     engine: Arc<Engine>,
     jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Sesión REST de Iurefficient (se restaura del llavero al primer uso).
-    iure_session: tokio::sync::Mutex<Option<Arc<Session>>>,
+    /// Sesiones REST de Iurefficient por cuenta (`host|correo`), restauradas del llavero
+    /// al primer uso: la de Ajustes y las de las instancias de trabajos anteriores.
+    iure_sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
 }
 
 #[derive(Serialize)]
@@ -904,6 +905,8 @@ struct IureUploadProgress {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IureUploadResult {
+    /// `host[:puerto]` de la instancia: los pasos siguientes del trabajo van a ella.
+    instance: String,
     folder: String,
     web_url: String,
     uploaded: Vec<iurefficient_connect::webdav::Uploaded>,
@@ -935,7 +938,7 @@ async fn iure_upload(app: AppHandle, state: State<'_, AppState>, request: IureUp
         s.iure_last_folder = Some(request.folder.clone());
         let _ = s.save(&state.settings_path);
     }
-    Ok(IureUploadResult { folder: request.folder, web_url: dav.acc.web_url(), uploaded })
+    Ok(IureUploadResult { instance: dav.acc.host(), folder: request.folder, web_url: dav.acc.web_url(), uploaded })
 }
 
 // ---------------------------------------------------------------------------
@@ -952,23 +955,103 @@ fn persist_session(acc: &Account, sess: &Session) {
     }
 }
 
-/// Sesión REST viva: la cacheada, o la restaurada del llavero.
+fn session_key(acc: &Account) -> String {
+    format!("{}|{}", acc.host(), acc.email)
+}
+
+/// Cuenta con la que se habla con `instance` (`host[:puerto]` de un trabajo guardado). Sin
+/// instancia, o si es la de Ajustes, la de Ajustes; si no, la cuenta registrada en el equipo
+/// para esa instancia (la pudo dejar cualquier app de la suite).
+fn iure_account_for(state: &AppState, instance: Option<&str>) -> Result<Account, String> {
+    let current = iure_account(state);
+    let Some(instance) = instance.map(str::trim).filter(|i| !i.is_empty()) else { return current };
+    let host = iurefficient_connect::account::normalize_host(instance).map_err(|e| e.to_string())?;
+    if let Ok(acc) = &current {
+        if acc.host() == host {
+            return current;
+        }
+    }
+    iurefficient_connect::registry::find(&host).ok_or_else(|| {
+        tr!(
+            "This was saved in {host}, which isn't connected on this computer. Sign in to it in Settings → Iurefficient.",
+            "Esto se guardó en {host}, que no está conectada en este equipo. Inicia sesión en ella en Ajustes → Iurefficient."
+        )
+    })
+}
+
+/// Sesión REST viva de la cuenta de Ajustes: la cacheada, o la restaurada del llavero.
 async fn iure_session(state: &AppState) -> Result<Arc<Session>, String> {
-    if let Some(s) = state.iure_session.lock().await.as_ref() {
+    iure_session_in(state, None).await
+}
+
+/// Sesión REST viva para `instance` (ver [`iure_account_for`]).
+async fn iure_session_in(state: &AppState, instance: Option<&str>) -> Result<Arc<Session>, String> {
+    let acc = iure_account_for(state, instance)?;
+    let key = session_key(&acc);
+    if let Some(s) = state.iure_sessions.lock().await.get(&key) {
         return Ok(s.clone());
     }
-    let acc = iure_account(state)?;
     let saved = secrets::leer(&acc, secrets::Kind::Session)
         .ok()
         .flatten()
         .and_then(|j| serde_json::from_str::<SessionExport>(&j).ok())
-        .ok_or_else(|| tr!("Sign in to Iurefficient from Settings", "Inicia sesión en Iurefficient desde Ajustes"))?;
+        .ok_or_else(|| tr!("Sign in to Iurefficient ({}) from Settings", "Inicia sesión en Iurefficient ({}) desde Ajustes", acc.host()))?;
     let sess = Session::new(acc.clone(), &iure_user_agent()).map_err(|e| e.to_string())?;
     sess.import(&saved).await.map_err(|e| format!("{e:#}"))?;
     persist_session(&acc, &sess);
     let sess = Arc::new(sess);
-    *state.iure_session.lock().await = Some(sess.clone());
+    state.iure_sessions.lock().await.insert(key, sess.clone());
     Ok(sess)
+}
+
+/// Una cuenta de Iurefficient registrada en el equipo, para el selector de Ajustes.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IureAccountInfo {
+    domain: String,
+    email: String,
+    alias: String,
+    color: Option<String>,
+    is_default: bool,
+    /// La que usa IureTranscribe (la de Ajustes).
+    current: bool,
+}
+
+/// Cuentas de Iurefficient registradas en el equipo por cualquier app de la suite.
+#[tauri::command]
+fn iure_accounts(state: State<'_, AppState>) -> Vec<IureAccountInfo> {
+    let current = iure_account(&state).ok();
+    let reg = iurefficient_connect::registry::load();
+    reg.accounts
+        .iter()
+        .filter_map(|e| {
+            let acc = e.account().ok()?;
+            Some(IureAccountInfo {
+                domain: e.domain.clone(),
+                email: e.email.clone(),
+                alias: e.alias.clone(),
+                color: e.color.clone(),
+                is_default: reg.is_default(&acc),
+                current: current.as_ref().is_some_and(|c| session_key(c) == session_key(&acc)),
+            })
+        })
+        .collect()
+}
+
+/// Cambia la cuenta de Ajustes a otra (registrada o escrita a mano). La contraseña WebDAV
+/// sale del llavero de esa cuenta; la de la anterior se queda en el llavero.
+#[tauri::command]
+fn iure_select_account(state: State<'_, AppState>, domain: String, email: String) -> Result<Settings, String> {
+    let acc = Account::new(&domain, &email).map_err(|e| e.to_string())?;
+    let mut s = state.settings.lock().unwrap();
+    s.iure_domain = acc.host();
+    s.iure_email = acc.email.clone();
+    s.iure_last_folder = None;
+    let mut to_disk = s.clone();
+    to_disk.iure_app_password.clear();
+    to_disk.save(&state.settings_path).map_err(|e| e.to_string())?;
+    s.iure_app_password = secrets::leer(&acc, secrets::Kind::WebDav).ok().flatten().unwrap_or_default();
+    Ok(s.clone())
 }
 
 #[derive(Serialize)]
@@ -994,8 +1077,10 @@ async fn iure_login(state: State<'_, AppState>, password: String, totp_code: Opt
         },
     };
     persist_session(&acc, &sess);
-    let _ = iurefficient_connect::account::set_active(&acc, "IureTranscribe");
-    *state.iure_session.lock().await = Some(Arc::new(sess));
+    // Se registra para las demás apps sin cambiar la predeterminada de la suite (la
+    // primera cuenta sí queda como predeterminada).
+    let _ = iurefficient_connect::registry::add(&acc, "IureTranscribe");
+    state.iure_sessions.lock().await.insert(session_key(&acc), Arc::new(sess));
     let name = user.name.clone().or_else(|| user.extra.get("full_name").and_then(|v| v.as_str()).map(str::to_string)).or(Some(user.email.clone()));
     Ok(IureLoginResult { logged_in: true, requires_totp: false, totp_token: None, name })
 }
@@ -1025,7 +1110,7 @@ async fn iure_session_status(state: State<'_, AppState>) -> Result<IureSessionSt
             Ok(IureSessionStatus { logged_in: true, name, email: Some(u.email), crm, terminology, error: None })
         }
         Err(e) => {
-            *state.iure_session.lock().await = None;
+            state.iure_sessions.lock().await.remove(&session_key(sess.account()));
             Ok(IureSessionStatus { logged_in: false, name: None, email: None, crm: false, terminology: None, error: Some(format!("{e:#}")) })
         }
     }
@@ -1033,10 +1118,10 @@ async fn iure_session_status(state: State<'_, AppState>) -> Result<IureSessionSt
 
 #[tauri::command]
 async fn iure_logout(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(s) = state.iure_session.lock().await.take() {
-        let _ = s.logout().await;
-    }
     if let Ok(acc) = iure_account(&state) {
+        if let Some(s) = state.iure_sessions.lock().await.remove(&session_key(&acc)) {
+            let _ = s.logout().await;
+        }
         let _ = secrets::borrar(&acc, secrets::Kind::Session);
         let _ = iurefficient_connect::account::clear_active(&acc);
     }
@@ -1109,6 +1194,7 @@ struct IureDocRef {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IureCaseUploadResult {
+    instance: String,
     documents: Vec<IureDocRef>,
     time_entry_id: Option<String>,
     web_url: String,
@@ -1147,12 +1233,12 @@ async fn iure_upload_to_case(app: AppHandle, state: State<'_, AppState>, request
         ),
         _ => None,
     };
-    Ok(IureCaseUploadResult { documents, time_entry_id, web_url: sess.account().web_url() })
+    Ok(IureCaseUploadResult { instance: sess.account().host(), documents, time_entry_id, web_url: sess.account().web_url() })
 }
 
 #[tauri::command]
-async fn iure_ai_options(state: State<'_, AppState>, document_id: String) -> Result<api::AiOptions, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_ai_options(state: State<'_, AppState>, document_id: String, instance: Option<String>) -> Result<api::AiOptions, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     api::ai_options(&sess, &document_id).await.map_err(|e| format!("{e:#}"))
 }
 
@@ -1168,8 +1254,8 @@ struct IureComposeRequest {
 }
 
 #[tauri::command]
-async fn iure_compose(state: State<'_, AppState>, request: IureComposeRequest) -> Result<String, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_compose(state: State<'_, AppState>, request: IureComposeRequest, instance: Option<String>) -> Result<String, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     let req = api::ComposeRequest {
         case_id: request.case_id,
         source_document_ids: request.source_document_ids,
@@ -1182,8 +1268,8 @@ async fn iure_compose(state: State<'_, AppState>, request: IureComposeRequest) -
 }
 
 #[tauri::command]
-async fn iure_compose_status(state: State<'_, AppState>, task_id: String) -> Result<api::ComposeStatus, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_compose_status(state: State<'_, AppState>, task_id: String, instance: Option<String>) -> Result<api::ComposeStatus, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     api::compose_status(&sess, &task_id).await.map_err(|e| format!("{e:#}"))
 }
 
@@ -1199,8 +1285,8 @@ struct IureDownloadRequest {
 
 /// Descarga un documento de la instancia (p. ej. la minuta generada) a la carpeta de salida.
 #[tauri::command]
-async fn iure_download_document(state: State<'_, AppState>, request: IureDownloadRequest) -> Result<String, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_download_document(state: State<'_, AppState>, request: IureDownloadRequest, instance: Option<String>) -> Result<String, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     let dir = PathBuf::from(&request.target_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let info = api::document(&sess, &request.document_id).await.map_err(|e| format!("{e:#}"))?;
@@ -1233,8 +1319,8 @@ struct IureSummaryRequest {
 /// Resumen con la IA de la instancia, usando las instrucciones de resumen de la app
 /// como `system_prompt` y la transcripción subida como documento de contexto.
 #[tauri::command]
-async fn iure_summary_via_chat(state: State<'_, AppState>, request: IureSummaryRequest) -> Result<DocumentResult, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_summary_via_chat(state: State<'_, AppState>, request: IureSummaryRequest, instance: Option<String>) -> Result<DocumentResult, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     let prompt = state.settings.lock().unwrap().effective_summary_prompt();
     let content = api::global_chat(
         &sess,
@@ -1261,8 +1347,8 @@ struct IureCommitments {
 
 /// Compromisos detectados por la instancia en una minuta (documento de la instancia).
 #[tauri::command]
-async fn iure_commitments(state: State<'_, AppState>, document_id: String) -> Result<IureCommitments, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_commitments(state: State<'_, AppState>, document_id: String, instance: Option<String>) -> Result<IureCommitments, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     let (commitments, case_id) = api::commitments(&sess, &document_id).await.map_err(|e| format!("{e:#}"))?;
     Ok(IureCommitments { commitments, case_id })
 }
@@ -1277,8 +1363,8 @@ struct IureApplyRequest {
 
 /// Convierte compromisos en tareas del proyecto. Devuelve cuántas se crearon.
 #[tauri::command]
-async fn iure_apply_commitments(state: State<'_, AppState>, request: IureApplyRequest) -> Result<u64, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_apply_commitments(state: State<'_, AppState>, request: IureApplyRequest, instance: Option<String>) -> Result<u64, String> {
+    let sess = iure_session_in(&state, instance.as_deref()).await?;
     api::apply_commitments(&sess, &request.document_id, &request.commitments, request.case_id.as_deref()).await.map_err(|e| format!("{e:#}"))
 }
 
@@ -1304,6 +1390,7 @@ struct IureCrmUploadRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IureCrmUploadResult {
+    instance: String,
     documents: Vec<IureDocRef>,
     activity_id: Option<String>,
     web_url: String,
@@ -1333,7 +1420,7 @@ async fn iure_upload_to_crm(app: AppHandle, state: State<'_, AppState>, request:
         }
         _ => None,
     };
-    Ok(IureCrmUploadResult { documents, activity_id, web_url: sess.account().web_url() })
+    Ok(IureCrmUploadResult { instance: sess.account().host(), documents, activity_id, web_url: sess.account().web_url() })
 }
 
 // ---------------------------------------------------------------------------
@@ -1749,7 +1836,7 @@ pub fn run() {
                 downloads: Arc::new(Downloads::default()),
                 engine: Arc::new(Engine::default()),
                 jobs: Mutex::new(HashMap::new()),
-                iure_session: tokio::sync::Mutex::new(None),
+                iure_sessions: tokio::sync::Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -1789,6 +1876,8 @@ pub fn run() {
             iure_login,
             iure_session_status,
             iure_logout,
+            iure_accounts,
+            iure_select_account,
             iure_ensure_webdav_password,
             iure_search_cases,
             iure_upload_to_case,

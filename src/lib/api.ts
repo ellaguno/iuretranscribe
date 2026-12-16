@@ -74,6 +74,8 @@ export interface IureUploaded {
 }
 
 export interface IureUploadResult {
+  /** Instancia (`host[:puerto]`) donde quedó: los pasos siguientes del trabajo van a ella. */
+  instance: string;
   folder: string;
   webUrl: string;
   uploaded: IureUploaded[];
@@ -118,7 +120,19 @@ export interface IureDocRef {
   isTranscript: boolean;
 }
 
+/** Cuenta de Iurefficient registrada en el equipo. */
+export interface IureAccount {
+  domain: string;
+  email: string;
+  alias: string;
+  color: string | null;
+  isDefault: boolean;
+  /** La que usa IureTranscribe (la de Ajustes). */
+  current: boolean;
+}
+
 export interface IureCaseUploadResult {
+  instance: string;
   documents: IureDocRef[];
   timeEntryId: string | null;
   webUrl: string;
@@ -165,6 +179,7 @@ export interface IureCrmItem {
 }
 
 export interface IureCrmUploadResult {
+  instance: string;
   documents: IureDocRef[];
   activityId: string | null;
   webUrl: string;
@@ -463,23 +478,28 @@ export const api = {
     invoke<IureLoginResult>("iure_login", { password, totpCode: totpCode ?? null, totpToken: totpToken ?? null }),
   iureSessionStatus: () => invoke<IureSessionStatus>("iure_session_status"),
   iureLogout: () => invoke<void>("iure_logout"),
+  /** Cuentas de Iurefficient registradas en el equipo por cualquier app de la suite. */
+  iureAccounts: () => invoke<IureAccount[]>("iure_accounts"),
+  /** Cambia la cuenta de Ajustes (la contraseña WebDAV sale del llavero de esa cuenta). */
+  iureSelectAccount: (domain: string, email: string) => invoke<Settings>("iure_select_account", { domain, email }),
   /** true si creó una contraseña de aplicación nueva con la sesión; false si ya había. */
   iureEnsureWebdavPassword: () => invoke<boolean>("iure_ensure_webdav_password"),
   iureSearchCases: (query: string) => invoke<IureCase[]>("iure_search_cases", { query }),
   iureUploadToCase: (req: { jobId: string; caseId: string | null; files: string[]; transcriptPath: string | null; hours: number | null; hoursDescription: string | null }) =>
     invoke<IureCaseUploadResult>("iure_upload_to_case", { request: req }),
-  iureAiOptions: (documentId: string) => invoke<IureAiOptions>("iure_ai_options", { documentId }),
-  iureCompose: (req: { blueprintId: string; caseId: string | null; sourceDocumentIds: string[]; title: string | null; attendees: string[]; extraInstructions: string | null }) =>
-    invoke<string>("iure_compose", { request: req }),
-  iureComposeStatus: (taskId: string) => invoke<IureComposeStatus>("iure_compose_status", { taskId }),
+  iureAiOptions: (documentId: string, instance?: string) => invoke<IureAiOptions>("iure_ai_options", { documentId, instance: instance ?? null }),
+  iureCompose: (req: { blueprintId: string; caseId: string | null; sourceDocumentIds: string[]; title: string | null; attendees: string[]; extraInstructions: string | null }, instance?: string) =>
+    invoke<string>("iure_compose", { request: req, instance: instance ?? null }),
+  iureComposeStatus: (taskId: string, instance?: string) => invoke<IureComposeStatus>("iure_compose_status", { taskId, instance: instance ?? null }),
   /** `baseName` sin extensión: el backend añade la del documento real (.md, .docx…). */
-  iureDownloadDocument: (documentId: string, targetDir: string, baseName: string) =>
-    invoke<string>("iure_download_document", { request: { documentId, targetDir, baseName } }),
-  iureSummaryViaChat: (documentId: string, outputDir: string, baseName: string) =>
-    invoke<DocumentResult>("iure_summary_via_chat", { request: { documentId, outputDir, baseName } }),
-  iureCommitments: (documentId: string) => invoke<{ commitments: IureCommitment[]; caseId: string | null }>("iure_commitments", { documentId }),
-  iureApplyCommitments: (documentId: string, caseId: string | null, commitments: IureCommitment[]) =>
-    invoke<number>("iure_apply_commitments", { request: { documentId, caseId, commitments } }),
+  iureDownloadDocument: (documentId: string, targetDir: string, baseName: string, instance?: string) =>
+    invoke<string>("iure_download_document", { request: { documentId, targetDir, baseName }, instance: instance ?? null }),
+  iureSummaryViaChat: (documentId: string, outputDir: string, baseName: string, instance?: string) =>
+    invoke<DocumentResult>("iure_summary_via_chat", { request: { documentId, outputDir, baseName }, instance: instance ?? null }),
+  iureCommitments: (documentId: string, instance?: string) =>
+    invoke<{ commitments: IureCommitment[]; caseId: string | null }>("iure_commitments", { documentId, instance: instance ?? null }),
+  iureApplyCommitments: (documentId: string, caseId: string | null, commitments: IureCommitment[], instance?: string) =>
+    invoke<number>("iure_apply_commitments", { request: { documentId, caseId, commitments }, instance: instance ?? null }),
   iureCrmSearch: (kind: IureCrmKind, query: string) => invoke<IureCrmItem[]>("iure_crm_search", { kind, query }),
   iureUploadToCrm: (req: { jobId: string; kind: IureCrmKind; id: string; files: string[]; activitySubject: string | null; activityDescription: string | null; durationMinutes: number | null }) =>
     invoke<IureCrmUploadResult>("iure_upload_to_crm", { request: req }),

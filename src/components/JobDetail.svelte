@@ -30,7 +30,7 @@
     commitError = "";
     commitDone = null;
     try {
-      const r = await api.iureCommitments(documentId);
+      const r = await api.iureCommitments(documentId, job.iure?.instance);
       commitments = r.commitments.map((c) => ({ ...c, include: true }));
       commitCaseId = r.caseId ?? job.iure?.caseId ?? null;
       if (!commitments.length) commitError = t("detail.noCommitments");
@@ -47,7 +47,7 @@
     commitApplying = true;
     commitError = "";
     try {
-      const n = await api.iureApplyCommitments(commitFor, commitCaseId, items);
+      const n = await api.iureApplyCommitments(commitFor, commitCaseId, items, job.iure?.instance);
       commitDone = n;
       toast(tn("detail.tasksCreated", n), "success", 7000);
       notify("IureTranscribe", tn("detail.tasksCreated", n));
@@ -77,7 +77,7 @@
     loadingBlueprints = true;
     blueprintError = "";
     try {
-      const o = await iureWaitAiOptions(doc.id, 4);
+      const o = await iureWaitAiOptions(doc.id, 4, job.iure?.instance);
       if (!o.canGenerate) blueprintError = o.reason === "no_text" ? t("detail.noTextYet") : t("detail.cannotGenerate");
       blueprints = o.blueprints;
     } catch (e) {
@@ -297,7 +297,7 @@
           <span><Icon name="clock" size={13} /> {t("detail.audio", { duration: fmtDuration(job.result.audioSecs) })}</span>
           <span><Icon name="zap" size={13} /> {t("detail.transcribedIn", { duration: fmtDuration(job.result.elapsedSecs), speed: fmtSpeed(job.result.audioSecs, job.result.elapsedSecs) })}</span>
           {#if job.result.detectedLanguage}<span>{t("detail.language", { lang: job.result.detectedLanguage })}</span>{/if}
-          {#if job.iure}<span class="iure" title={job.iure.files.join(", ")}><Icon name="cloud" size={13} /> Iurefficient: {job.iure.folder || t("detail.iureRoot")}</span>{/if}
+          {#if job.iure}<span class="iure" title={(job.iure.instance ? job.iure.instance + " · " : "") + job.iure.files.join(", ")}><Icon name="cloud" size={13} /> Iurefficient: {job.iure.folder || t("detail.iureRoot")}</span>{/if}
         </div>
       {:else if isActive(job)}
         <div class="stats"><span class="spin"><Icon name="loader" size={13} /></span><span>{t("detail.processing")}</span></div>
