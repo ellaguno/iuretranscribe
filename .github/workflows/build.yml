@@ -98,9 +98,13 @@ jobs:
         if: matrix.features == 'vulkan' && startsWith(matrix.os, 'windows')
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
+          # Versión fija: con la 1.4.370.0 (dic. 2026) los shaders de ggml-vulkan de whisper no enlazan
+          # en Windows (símbolos set_rows_*_rte sin resolver). La 1.4.363.1 es la de la 0.8.9.
+          $ver = "1.4.363.1"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkan-sdk.exe" -OutFile vulkan-sdk.exe
           Start-Process -Wait -FilePath .\vulkan-sdk.exe -ArgumentList "--accept-licenses","--default-answer","--confirm-command","install"
-          $sdk = (Get-ChildItem C:\VulkanSDK | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          $sdk = "C:\VulkanSDK\$ver"
+          if (-not (Test-Path $sdk)) { throw "no se instaló el SDK de Vulkan $ver" }
           "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           Write-Host "Vulkan SDK en $sdk"
