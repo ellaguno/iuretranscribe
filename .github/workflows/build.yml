@@ -559,6 +559,35 @@ jobs:
           done
           ls -la dist-release
 
+      # Firma minisign (la misma clave del actualizador) de los instaladores que Tauri no
+      # firma: .deb, .rpm, .msi y .dmg. iureapps la comprueba antes de instalar; sin ella
+      # avisaba «este instalador no publica firma». Se firma ya con el nombre final y
+      # después de SignPath y de la notarización, que cambian los bytes.
+      - name: Firmar los instaladores sin .sig
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::notice::Sin TAURI_SIGNING_PRIVATE_KEY: los instaladores se publican sin .sig."
+            exit 0
+          fi
+          n=0
+          for f in dist-release/*.deb dist-release/*.rpm dist-release/*.msi dist-release/*.dmg; do
+            [ -f "$f" ] || continue
+            [ -f "$f.sig" ] && continue
+            npx tauri signer sign -k "$TAURI_SIGNING_PRIVATE_KEY" -p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$f"
+            if [ ! -s "$f.sig" ]; then
+              echo "::error::No se generó la firma de $f"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+          echo "$n instaladores firmados"
+          ls -la dist-release
+
       - name: Publicar en la release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -607,6 +636,10 @@ jobs:
           for sig in glob.glob("artifacts/**/*.sig", recursive=True):
               name = os.path.basename(sig)
               asset = name[:-4]  # sin .sig
+              # Sólo los artefactos del actualizador; los .sig de .deb/.rpm/.msi/.dmg son
+              # para iureapps y no deben pisar la entrada del AppImage o del .exe.
+              if not asset.endswith((".AppImage", ".app.tar.gz", ".exe")):
+                  continue
               variant = None
               for v in targets:
                   # IureTranscribe_<versión>_<orden>-<variante>.<ext>
