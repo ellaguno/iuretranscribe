@@ -112,6 +112,10 @@ export interface IureCase {
   status: string;
   clientName: string | null;
   clientId: string | null;
+  /** `host[:puerto]` de la instancia donde vive (ahí se sube y se redacta su minuta). */
+  instance: string;
+  /** Nombre de la instancia para mostrar; vacío si solo hay una conectada. */
+  instanceLabel: string;
 }
 
 export interface IureDocRef {
@@ -176,6 +180,10 @@ export interface IureCrmItem {
   status: string | null;
   stage: string | null;
   amount: number | null;
+  /** `host[:puerto]` de su instancia. */
+  instance: string;
+  /** Nombre de la instancia para mostrar; vacío si solo hay una conectada. */
+  instanceLabel: string;
 }
 
 export interface IureCrmUploadResult {
@@ -484,8 +492,10 @@ export const api = {
   iureSelectAccount: (domain: string, email: string) => invoke<Settings>("iure_select_account", { domain, email }),
   /** true si creó una contraseña de aplicación nueva con la sesión; false si ya había. */
   iureEnsureWebdavPassword: () => invoke<boolean>("iure_ensure_webdav_password"),
-  iureSearchCases: (query: string) => invoke<IureCase[]>("iure_search_cases", { query }),
-  iureUploadToCase: (req: { jobId: string; caseId: string | null; files: string[]; transcriptPath: string | null; hours: number | null; hoursDescription: string | null }) =>
+  /** Proyectos de todas las instancias conectadas; con `instance`, solo de esa. */
+  iureSearchCases: (query: string, instance?: string) => invoke<IureCase[]>("iure_search_cases", { query, instance: instance ?? null }),
+  /** `instance`: la del proyecto elegido (sin ella, la de Ajustes). */
+  iureUploadToCase: (req: { jobId: string; caseId: string | null; files: string[]; transcriptPath: string | null; hours: number | null; hoursDescription: string | null; instance?: string | null }) =>
     invoke<IureCaseUploadResult>("iure_upload_to_case", { request: req }),
   iureAiOptions: (documentId: string, instance?: string) => invoke<IureAiOptions>("iure_ai_options", { documentId, instance: instance ?? null }),
   iureCompose: (req: { blueprintId: string; caseId: string | null; sourceDocumentIds: string[]; title: string | null; attendees: string[]; extraInstructions: string | null }, instance?: string) =>
@@ -501,7 +511,7 @@ export const api = {
   iureApplyCommitments: (documentId: string, caseId: string | null, commitments: IureCommitment[], instance?: string) =>
     invoke<number>("iure_apply_commitments", { request: { documentId, caseId, commitments }, instance: instance ?? null }),
   iureCrmSearch: (kind: IureCrmKind, query: string) => invoke<IureCrmItem[]>("iure_crm_search", { kind, query }),
-  iureUploadToCrm: (req: { jobId: string; kind: IureCrmKind; id: string; files: string[]; activitySubject: string | null; activityDescription: string | null; durationMinutes: number | null }) =>
+  iureUploadToCrm: (req: { jobId: string; kind: IureCrmKind; id: string; files: string[]; activitySubject: string | null; activityDescription: string | null; durationMinutes: number | null; instance?: string | null }) =>
     invoke<IureCrmUploadResult>("iure_upload_to_crm", { request: req }),
   listAudioDevices: () => invoke<DeviceList>("list_audio_devices"),
   startRecording: (speakers: [string, string] | null) => invoke<StartRecordingInfo>("start_recording", { speakers }),

@@ -61,7 +61,8 @@
     clearTimeout(caseTimer);
     caseTimer = setTimeout(async () => {
       try {
-        caseResults = await api.iureSearchCases(caseQuery);
+        // Las tareas van donde vive la minuta: solo se busca en su instancia.
+        caseResults = await api.iureSearchCases(caseQuery, job.iure?.instance);
       } catch {
         caseResults = [];
       }

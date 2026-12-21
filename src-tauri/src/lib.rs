@@ -1163,10 +1163,127 @@ fn hostname_label() -> String {
         .unwrap_or_else(|| lang::pick("this computer", "este equipo").into())
 }
 
+/// Instancias en las que se busca a la vez como mucho.
+const MAX_SEARCH_ACCOUNTS: usize = 9;
+
+/// Cuentas en las que se busca un destino: la de Ajustes primero y después las demás
+/// registradas en el equipo, una por instancia.
+fn search_accounts(current: Option<Account>, registered: Vec<Account>) -> Vec<Account> {
+    let mut out: Vec<Account> = Vec::new();
+    for acc in current.into_iter().chain(registered) {
+        if out.len() >= MAX_SEARCH_ACCOUNTS {
+            break;
+        }
+        if !out.iter().any(|a| a.host() == acc.host()) {
+            out.push(acc);
+        }
+    }
+    out
+}
+
+/// Una sesión viva y cómo se llama su instancia (alias del registro o host). El nombre va vacío
+/// cuando solo hay una: no hace falta decir de cuál es cada resultado.
+type NamedSession = (Arc<Session>, String);
+
+/// Sesiones de todas las instancias conectadas en este equipo (o solo la de `instance`). Las
+/// que no tienen sesión guardada se saltan; si ninguna la tiene, el error de la primera.
+async fn iure_sessions_for_search(state: &AppState, instance: Option<&str>) -> Result<Vec<NamedSession>, String> {
+    if let Some(i) = instance.map(str::trim).filter(|i| !i.is_empty()) {
+        return Ok(vec![(iure_session_in(state, Some(i)).await?, String::new())]);
+    }
+    let reg = iurefficient_connect::registry::load();
+    let registered: Vec<Account> = reg.accounts.iter().filter_map(|e| e.account().ok()).collect();
+    let accounts = search_accounts(iure_account(state).ok(), registered);
+    let mut out: Vec<NamedSession> = Vec::new();
+    let mut first_err: Option<String> = None;
+    for acc in &accounts {
+        let host = acc.host();
+        match iure_session_in(state, Some(&host)).await {
+            Ok(s) => {
+                let alias = reg.find(&host).map(|e| e.alias.trim().to_string()).filter(|a| !a.is_empty());
+                out.push((s, alias.unwrap_or(host)));
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(first_err.unwrap_or_else(|| tr!("Sign in to Iurefficient from Settings", "Inicia sesión en Iurefficient desde Ajustes")));
+    }
+    if out.len() == 1 {
+        for s in &mut out {
+            s.1.clear();
+        }
+    }
+    Ok(out)
+}
+
+/// Un proyecto encontrado y la instancia donde vive (ahí se sube y se redacta su minuta).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IureCaseHit {
+    #[serde(flatten)]
+    case: api::CaseSummary,
+    /// `host[:puerto]` de su instancia.
+    instance: String,
+    /// Nombre de la instancia para mostrar; vacío si solo hay una conectada.
+    instance_label: String,
+}
+
+/// Un lead u oportunidad encontrado y su instancia.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IureCrmHit {
+    #[serde(flatten)]
+    item: api::CrmItem,
+    instance: String,
+    instance_label: String,
+}
+
+/// Junta lo que encontró cada instancia: una que falla no esconde lo de las demás; si fallan
+/// todas, el error de la primera.
+fn merge_hits<T, H>(found: Vec<(&NamedSession, anyhow::Result<Vec<T>>)>, hit: impl Fn(T, String, String) -> H) -> Result<Vec<H>, String> {
+    let mut out = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut any_ok = false;
+    for ((sess, label), r) in found {
+        match r {
+            Ok(items) => {
+                any_ok = true;
+                let host = sess.account().host();
+                out.extend(items.into_iter().map(|i| hit(i, host.clone(), label.clone())));
+            }
+            Err(e) => {
+                first_err.get_or_insert(format!("{e:#}"));
+            }
+        }
+    }
+    match first_err {
+        Some(e) if !any_ok => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// Busca proyectos en las sesiones dadas (todas a la vez).
+async fn search_cases_in(sessions: &[NamedSession], query: &str) -> Result<Vec<IureCaseHit>, String> {
+    let found = futures_util::future::join_all(sessions.iter().map(|ns| async move { (ns, api::cases(&ns.0, Some(query), 50).await) })).await;
+    merge_hits(found, |case, instance, instance_label| IureCaseHit { case, instance, instance_label })
+}
+
+/// Busca leads u oportunidades en las sesiones dadas (todas a la vez).
+async fn search_crm_in(sessions: &[NamedSession], kind: api::CrmKind, query: &str) -> Result<Vec<IureCrmHit>, String> {
+    let found = futures_util::future::join_all(sessions.iter().map(|ns| async move { (ns, api::crm_list(&ns.0, kind, Some(query), 100).await) })).await;
+    merge_hits(found, |item, instance, instance_label| IureCrmHit { item, instance, instance_label })
+}
+
+/// Proyectos de **todas** las instancias conectadas (antes solo la de Ajustes: con varias, un
+/// proyecto de otra no aparecía). Con `instance`, solo en esa (las tareas de una minuta van
+/// donde vive la minuta).
 #[tauri::command]
-async fn iure_search_cases(state: State<'_, AppState>, query: String) -> Result<Vec<api::CaseSummary>, String> {
-    let sess = iure_session(&state).await?;
-    api::cases(&sess, Some(&query), 50).await.map_err(|e| format!("{e:#}"))
+async fn iure_search_cases(state: State<'_, AppState>, query: String, instance: Option<String>) -> Result<Vec<IureCaseHit>, String> {
+    let sessions = iure_sessions_for_search(&state, instance.as_deref()).await?;
+    search_cases_in(&sessions, &query).await
 }
 
 #[derive(Deserialize)]
@@ -1181,6 +1298,9 @@ struct IureCaseUploadRequest {
     /// Horas a registrar en el proyecto (None = no registrar).
     hours: Option<f64>,
     hours_description: Option<String>,
+    /// Instancia del proyecto elegido (None = la de Ajustes).
+    #[serde(default)]
+    instance: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1207,7 +1327,7 @@ fn remote_name_for(local: &Path) -> Option<String> {
 
 #[tauri::command]
 async fn iure_upload_to_case(app: AppHandle, state: State<'_, AppState>, request: IureCaseUploadRequest) -> Result<IureCaseUploadResult, String> {
-    let sess = iure_session(&state).await?;
+    let sess = iure_session_in(&state, request.instance.as_deref()).await?;
     let total_files = request.files.len();
     let mut documents = Vec::new();
     for (index, f) in request.files.iter().enumerate() {
@@ -1368,11 +1488,12 @@ async fn iure_apply_commitments(state: State<'_, AppState>, request: IureApplyRe
     api::apply_commitments(&sess, &request.document_id, &request.commitments, request.case_id.as_deref()).await.map_err(|e| format!("{e:#}"))
 }
 
+/// Leads u oportunidades de todas las instancias conectadas.
 #[tauri::command]
-async fn iure_crm_search(state: State<'_, AppState>, kind: String, query: String) -> Result<Vec<api::CrmItem>, String> {
-    let sess = iure_session(&state).await?;
+async fn iure_crm_search(state: State<'_, AppState>, kind: String, query: String) -> Result<Vec<IureCrmHit>, String> {
+    let sessions = iure_sessions_for_search(&state, None).await?;
     let k = if kind == "lead" { api::CrmKind::Lead } else { api::CrmKind::Opportunity };
-    api::crm_list(&sess, k, Some(&query), 100).await.map_err(|e| format!("{e:#}"))
+    search_crm_in(&sessions, k, &query).await
 }
 
 #[derive(Deserialize)]
@@ -1385,6 +1506,9 @@ struct IureCrmUploadRequest {
     activity_subject: Option<String>,
     activity_description: Option<String>,
     duration_minutes: Option<u32>,
+    /// Instancia del lead u oportunidad elegido (None = la de Ajustes).
+    #[serde(default)]
+    instance: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1398,7 +1522,7 @@ struct IureCrmUploadResult {
 
 #[tauri::command]
 async fn iure_upload_to_crm(app: AppHandle, state: State<'_, AppState>, request: IureCrmUploadRequest) -> Result<IureCrmUploadResult, String> {
-    let sess = iure_session(&state).await?;
+    let sess = iure_session_in(&state, request.instance.as_deref()).await?;
     let kind = if request.kind == "lead" { api::CrmKind::Lead } else { api::CrmKind::Opportunity };
     let total_files = request.files.len();
     let mut documents = Vec::new();
@@ -1915,6 +2039,104 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Una instancia falsa de Iurefficient (HTTP, un hilo por conexión): renueva la sesión y
+    /// responde la búsqueda de proyectos y de oportunidades con lo que le toca a `tag`.
+    fn fake_instance(tag: &'static str, down: bool) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let target = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                    let path = target.split('?').next().unwrap_or("");
+                    let venta = target.to_lowercase().contains("search=venta");
+                    let (status, body) = match path {
+                        "/api/auth/refresh" => (200, "{}".to_string()),
+                        "/api/auth/me" => (200, format!(r#"{{"user":{{"id":7,"email":"laura@{tag}.mx","name":"Laura {tag}"}}}}"#)),
+                        _ if down => (500, r#"{"error":"caída"}"#.to_string()),
+                        // «Venta de Iurefficient» solo existe en B.
+                        "/api/cases" if tag == "B" && venta => (200, r#"{"cases":[{"id":"c9","case_number":"77/2026","title":"Venta de Iurefficient","status":"active"}]}"#.to_string()),
+                        "/api/cases" => (200, r#"{"cases":[]}"#.to_string()),
+                        "/api/plugins/crm/opportunities" if venta => (200, format!(r#"{{"items":[{{"id":"o1","name":"Venta {tag}","status":"open"}}]}}"#)),
+                        "/api/plugins/crm/opportunities" => (200, r#"{"items":[]}"#.to_string()),
+                        _ => (404, r#"{"error":"no existe"}"#.to_string()),
+                    };
+                    let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn fake_session(base: &str) -> Arc<Session> {
+        let acc = Account::new(base, "laura@despacho.mx").unwrap();
+        let sess = Session::new(acc, "iuretranscribe-test").unwrap();
+        let saved = SessionExport { cookies: vec!["refresh_token_cookie=r1".into(), "csrf_refresh_token=c1".into()] };
+        sess.import(&saved).await.unwrap();
+        Arc::new(sess)
+    }
+
+    /// Fallo del dueño (2026-12-21): con varias instancias conectadas el buscador solo veía los
+    /// proyectos de la de Ajustes, así que no se podía subir ni pedir la minuta para un proyecto
+    /// de otra. Un proyecto que solo existe en la segunda se encuentra y dice de cuál es.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_finds_a_project_that_only_the_second_instance_has() {
+        let a = fake_session(&fake_instance("A", false)).await;
+        let b = fake_session(&fake_instance("B", false)).await;
+        let host_b = b.account().host();
+        let sessions = vec![(a.clone(), "Despacho".to_string()), (b.clone(), "Notaría".to_string())];
+        let hits = search_cases_in(&sessions, "venta").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].case.id.as_str(), hits[0].case.title.as_str()), ("c9", "Venta de Iurefficient"));
+        assert_eq!((hits[0].instance.as_str(), hits[0].instance_label.as_str()), (host_b.as_str(), "Notaría"));
+        // Lo que ve la interfaz: los campos del proyecto y su instancia, juntos.
+        let json = serde_json::to_value(&hits[0]).unwrap();
+        assert_eq!(json["caseNumber"], "77/2026");
+        assert_eq!(json["instance"], host_b.as_str());
+        assert_eq!(json["instanceLabel"], "Notaría");
+        // El CRM también: el mismo id en las dos, cada uno con su instancia.
+        let crm = search_crm_in(&sessions, api::CrmKind::Opportunity, "venta").await.unwrap();
+        let places: Vec<(&str, &str)> = crm.iter().map(|h| (h.item.name.as_str(), h.instance.as_str())).collect();
+        assert_eq!(places, [("Venta A", a.account().host().as_str()), ("Venta B", host_b.as_str())]);
+        // Solo en la principal (lo de antes) no aparece.
+        assert!(search_cases_in(&sessions[..1], "venta").await.unwrap().is_empty());
+    }
+
+    /// Una instancia caída no esconde lo que encontró la otra; si fallan todas, se dice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_survives_an_instance_that_fails() {
+        let down = fake_session(&fake_instance("A", true)).await;
+        let b = fake_session(&fake_instance("B", false)).await;
+        let sessions = vec![(down.clone(), "Despacho".to_string()), (b, "Notaría".to_string())];
+        let hits = search_cases_in(&sessions, "venta").await.unwrap();
+        assert_eq!(hits.iter().map(|h| h.case.id.as_str()).collect::<Vec<_>>(), ["c9"]);
+        assert!(search_cases_in(&sessions[..1], "venta").await.is_err());
+    }
+
+    /// La de Ajustes primero, una cuenta por instancia y con tope.
+    #[test]
+    fn search_accounts_start_with_the_settings_one() {
+        let acc = |d: &str, e: &str| Account::new(d, e).unwrap();
+        let v = search_accounts(Some(acc("b.example.mx", "yo@b.mx")), vec![acc("a.example.mx", "yo@a.mx"), acc("b.example.mx", "otra@b.mx"), acc("c.example.mx", "yo@c.mx")]);
+        let got: Vec<(String, String)> = v.iter().map(|a| (a.host(), a.email.clone())).collect();
+        assert_eq!(got, [("b.example.mx".to_string(), "yo@b.mx".to_string()), ("a.example.mx".into(), "yo@a.mx".into()), ("c.example.mx".into(), "yo@c.mx".into())]);
+        assert_eq!(search_accounts(None, vec![acc("a.example.mx", "yo@a.mx")]).len(), 1);
+        let many: Vec<Account> = (0..30).map(|i| acc(&format!("i{i}.example.mx"), "yo@x.mx")).collect();
+        assert_eq!(search_accounts(None, many).len(), MAX_SEARCH_ACCOUNTS);
+    }
 
     #[test]
     fn rename_job_moves_derived_files() {

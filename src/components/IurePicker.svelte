@@ -125,18 +125,21 @@
     await saveSettings({ iureUploadMedia: includeMedia });
     let ok = false;
     if (mode === "webdav" && listing) ok = await saveToIurefficient(job, listing.path, includeMedia);
-    else if (mode === "case" && selectedCase) ok = await saveToCase(job, selectedCase.id, `${selectedCase.caseNumber} · ${selectedCase.title}`, includeMedia, logHours ? hours : null);
-    else if (mode === "crm" && selectedCrm) ok = await saveToCrm(job, selectedCrm.kind, selectedCrm.id, selectedCrm.name, includeMedia, withActivity);
+    else if (mode === "case" && selectedCase) ok = await saveToCase(job, selectedCase.id, `${selectedCase.caseNumber} · ${selectedCase.title}`, includeMedia, logHours ? hours : null, selectedCase.instance);
+    else if (mode === "crm" && selectedCrm) ok = await saveToCrm(job, selectedCrm.kind, selectedCrm.id, selectedCrm.name, includeMedia, withActivity, selectedCrm.instance);
     if (ok) {
       onclose();
       onsaved?.();
     }
   }
+  // Con varias instancias conectadas dos resultados pueden tener el mismo id.
+  const sameCase = (a: IureCase | null, b: IureCase) => !!a && a.id === b.id && a.instance === b.instance;
+  const sameCrm = (a: IureCrmItem | null, b: IureCrmItem) => !!a && a.id === b.id && a.instance === b.instance;
   function baseName(p: string) {
     return p.split(/[\\/]/).pop() ?? p;
   }
   let destinoLabel = $derived(
-    mode === "webdav" ? (listing?.path || t("picker.theRoot")) : mode === "case" ? (selectedCase ? `${selectedCase.caseNumber} · ${selectedCase.title}` : t("picker.aCase", { case: term("case").toLowerCase() })) : selectedCrm ? selectedCrm.name : crmKind === "lead" ? t("picker.aLead") : t("picker.anOpportunity"),
+    mode === "webdav" ? (listing?.path || t("picker.theRoot")) : mode === "case" ? (selectedCase ? `${selectedCase.caseNumber} · ${selectedCase.title}${selectedCase.instanceLabel ? ` (${selectedCase.instanceLabel})` : ""}` : t("picker.aCase", { case: term("case").toLowerCase() })) : selectedCrm ? `${selectedCrm.name}${selectedCrm.instanceLabel ? ` (${selectedCrm.instanceLabel})` : ""}` : crmKind === "lead" ? t("picker.aLead") : t("picker.anOpportunity"),
   );
 </script>
 
@@ -194,22 +197,24 @@
         {/each}
       {:else if mode === "case"}
         {#if !cases.length}<div class="empty hint">{t("picker.noResults")}</div>{/if}
-        {#each cases as c (c.id)}
-          <button class="row" class:selected={selectedCase?.id === c.id} onclick={() => (selectedCase = c)}>
+        {#each cases as c (`${c.instance}|${c.id}`)}
+          <button class="row" class:selected={sameCase(selectedCase, c)} onclick={() => (selectedCase = c)}>
             <Icon name="layers" size={16} />
             <span class="name"><strong>{c.caseNumber}</strong> · {c.title}</span>
             {#if c.clientName}<span class="hint">{c.clientName}</span>{/if}
-            {#if selectedCase?.id === c.id}<Icon name="check" size={14} />{/if}
+            {#if c.instanceLabel}<span class="pill" title={c.instance}>{c.instanceLabel}</span>{/if}
+            {#if sameCase(selectedCase, c)}<Icon name="check" size={14} />{/if}
           </button>
         {/each}
       {:else}
         {#if !crmItems.length}<div class="empty hint">{t("picker.noResults")}</div>{/if}
-        {#each crmItems as it (it.id)}
-          <button class="row" class:selected={selectedCrm?.id === it.id} onclick={() => (selectedCrm = it)}>
+        {#each crmItems as it (`${it.instance}|${it.id}`)}
+          <button class="row" class:selected={sameCrm(selectedCrm, it)} onclick={() => (selectedCrm = it)}>
             <Icon name="sparkles" size={16} />
             <span class="name"><strong>{it.name}</strong>{it.organization ? ` · ${it.organization}` : ""}</span>
             {#if it.stage}<span class="pill">{it.stage}</span>{:else if it.status}<span class="pill">{it.status}</span>{/if}
-            {#if selectedCrm?.id === it.id}<Icon name="check" size={14} />{/if}
+            {#if it.instanceLabel}<span class="pill" title={it.instance}>{it.instanceLabel}</span>{/if}
+            {#if sameCrm(selectedCrm, it)}<Icon name="check" size={14} />{/if}
           </button>
         {/each}
       {/if}

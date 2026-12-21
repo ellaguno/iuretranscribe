@@ -1099,7 +1099,8 @@ export function suggestedHours(job: Job): number {
   return Math.max(0.25, Math.round((secs / 3600) * 4) / 4);
 }
 
-export async function saveToCase(job: Job, caseId: string, caseTitle: string, includeMedia: boolean, hours: number | null): Promise<boolean> {
+/** `instance`: la del proyecto elegido (con varias conectadas puede no ser la de Ajustes). */
+export async function saveToCase(job: Job, caseId: string, caseTitle: string, includeMedia: boolean, hours: number | null, instance?: string): Promise<boolean> {
   const files = iureFilesFor(job, includeMedia);
   if (!files.length) {
     toast(t("toast.nothingToUpload"), "error");
@@ -1108,7 +1109,7 @@ export async function saveToCase(job: Job, caseId: string, caseTitle: string, in
   job.iureUpload = { fileName: "", index: 0, totalFiles: files.length, sent: 0, total: 0 };
   try {
     const transcriptPath = transcriptPathOf(job);
-    const res = await api.iureUploadToCase({ jobId: job.id, caseId, files, transcriptPath, hours, hoursDescription: hours ? t("toast.meeting", { name: job.name }) : null });
+    const res = await api.iureUploadToCase({ jobId: job.id, caseId, files, transcriptPath, hours, hoursDescription: hours ? t("toast.meeting", { name: job.name }) : null, instance: instance ?? null });
     job.iure = { instance: res.instance, mode: "case", folder: caseTitle, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), caseId, caseTitle, documents: res.documents, timeEntryId: res.timeEntryId, composed: [] };
     toast(tn("toast.savedToCase", res.documents.length, { title: caseTitle, hours: res.timeEntryId ? t("toast.hoursLogged") : "" }), "success", 6000);
     autoComposeMinutes(job); // en segundo plano
@@ -1121,7 +1122,7 @@ export async function saveToCase(job: Job, caseId: string, caseTitle: string, in
   }
 }
 
-export async function saveToCrm(job: Job, kind: IureCrmKind, id: string, name: string, includeMedia: boolean, withActivity: boolean): Promise<boolean> {
+export async function saveToCrm(job: Job, kind: IureCrmKind, id: string, name: string, includeMedia: boolean, withActivity: boolean, instance?: string): Promise<boolean> {
   const files = iureFilesFor(job, includeMedia);
   if (!files.length) {
     toast(t("toast.nothingToUpload"), "error");
@@ -1139,6 +1140,7 @@ export async function saveToCrm(job: Job, kind: IureCrmKind, id: string, name: s
       activitySubject: withActivity ? t("toast.meeting", { name: job.name.replace(/\.[^.]+$/, "") }) : null,
       activityDescription: withActivity ? description : null,
       durationMinutes: withActivity ? minutes : null,
+      instance: instance ?? null,
     });
     const label = `${kind === "lead" ? t("toast.lead") : t("toast.opportunity")} · ${name}`;
     job.iure = { instance: res.instance, mode: "crm", folder: label, webUrl: res.webUrl, files: res.documents.map((d) => d.fileName), savedAt: Date.now(), documents: res.documents, crm: { kind, id, name, activityId: res.activityId } };
@@ -1158,7 +1160,7 @@ export function transcriptPathOf(job: Job): string | null {
 }
 
 /** Sube únicamente la transcripción a la instancia (a un proyecto o sin proyecto) para poder componer con el motor. */
-export async function uploadTranscriptOnly(job: Job, caseId: string | null, caseTitle: string | null): Promise<boolean> {
+export async function uploadTranscriptOnly(job: Job, caseId: string | null, caseTitle: string | null, instance?: string): Promise<boolean> {
   const path = transcriptPathOf(job);
   if (!path) {
     toast(t("toast.noTranscript"), "error");
@@ -1166,7 +1168,7 @@ export async function uploadTranscriptOnly(job: Job, caseId: string | null, case
   }
   job.iureUpload = { fileName: "", index: 0, totalFiles: 1, sent: 0, total: 0 };
   try {
-    const res = await api.iureUploadToCase({ jobId: job.id, caseId, files: [path], transcriptPath: path, hours: null, hoursDescription: null });
+    const res = await api.iureUploadToCase({ jobId: job.id, caseId, files: [path], transcriptPath: path, hours: null, hoursDescription: null, instance: instance ?? null });
     const label = caseTitle ?? t("toast.generalNoProject");
     // Lo de otra instancia no se mezcla: sus documentos y minutas no existen en esta.
     const prev = job.iure && (job.iure.instance ?? res.instance) === res.instance ? job.iure : undefined;
