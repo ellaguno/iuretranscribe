@@ -432,6 +432,10 @@ No recopila telemetría ni estadísticas de uso. Las credenciales de Iurefficien
 llavero del sistema operativo; la llave de OpenRouter, en el archivo de ajustes del usuario.
 Política completa: [PRIVACY.md](PRIVACY.md).
 
+## Apoya este proyecto
+
+☕ Si este proyecto te sirve, puedes apoyarlo: [cómprame un café](https://buymeacoffee.com/ellaguno).
+
 ## Licencia
 
 Apache License 2.0 — ver [LICENSE](LICENSE).

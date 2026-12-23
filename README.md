@@ -432,6 +432,10 @@ It collects no telemetry and no usage statistics. Iurefficient credentials are s
 operating system keychain; the OpenRouter key, in the user's settings file. Full policy:
 [PRIVACY.md](PRIVACY.md).
 
+## Support this project
+
+☕ If you find this project useful, you can support it: [buy me a coffee](https://buymeacoffee.com/ellaguno).
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
